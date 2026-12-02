@@ -16,6 +16,25 @@ production moves on: the first production write after capture copies the
 block out (copy-on-write).  ``refs`` is what makes "a shared block counts
 once" true in the accounting.
 
+Incremental accounting
+----------------------
+The pool-wide counters live in a single ``pool_stats`` row and are adjusted
+inside the same transaction as the data they describe.  A single-block write
+therefore costs a handful of point updates — no ``COUNT`` / ``EXISTS`` pass
+over the block maps or the physical pool — and the capacity panel reads one
+row to report used blocks, the production reserve and the test volume's
+remaining allowance, all from one committed state.
+
+Free physical blocks (``refs = 0``) are registered in ``free_slots``.  Taking
+a block is an indexed ``LIMIT 1`` lookup instead of a scan of ``pool``; a
+released block is put straight back, so freed blocks are reused before the
+pool grows.
+
+A legacy database (created before ``pool_stats`` / ``free_slots`` existed) is
+upgraded once on startup: the counters are rebuilt with full scans and the
+free slots are backfilled.  Volume data and any existing snapshot are kept
+as-is; only bookkeeping tables are added.
+
 Production reserve
 ------------------
 While a snapshot exists the pool keeps this many free blocks for production:
@@ -32,18 +51,20 @@ its change and rolls back otherwise.  A production write always frees at
 least as much reserve as it spends, so it can never be refused while that
 invariant holds — a snapshot never stops a production block being rewritten.
 
-Snapshot creation is checked up front: after capture ``pinned ==
-prod_written``, so it requires ``free >= prod_blocks``.  Otherwise it is
-refused and the transaction rolls back, leaving data and any existing
-snapshot untouched.
+Snapshot creation is checked up front against the counters visible when the
+transaction takes effect: after capture ``pinned == prod_written``, so it
+requires ``free >= prod_blocks``.  Otherwise it is refused and the
+transaction rolls back, leaving data, counters and any existing snapshot
+untouched.
 
 At zero headroom a test block can still overwrite itself (its physical block
 is uniquely owned), a net-zero change.
 
 All mutations run inside ``BEGIN IMMEDIATE``, so read → decide → write is
 atomic and a concurrent snapshot creation and test write cannot both consume
-the same headroom.  Unwritten blocks read as zero bytes; snapshots read the
-bytes captured at creation.
+the same headroom: each operation judges the space using the occupancy and
+reserve actually committed at the moment its write lock starts.  Unwritten
+blocks read as zero bytes; snapshots read the bytes captured at creation.
 """
 
 from __future__ import annotations
@@ -93,6 +114,22 @@ CREATE TABLE IF NOT EXISTS snap_blocks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_snap_blocks_phys ON snap_blocks(phys_id);
+
+-- Reusable free physical blocks: one row exactly while pool.refs == 0.
+CREATE TABLE IF NOT EXISTS free_slots (
+    phys_id INTEGER PRIMARY KEY REFERENCES pool(id)
+);
+
+-- Pool-wide counters, maintained incrementally inside each write transaction.
+CREATE TABLE IF NOT EXISTS pool_stats (
+    id          INTEGER PRIMARY KEY CHECK (id = 1),
+    used        INTEGER NOT NULL DEFAULT 0 CHECK (used >= 0),
+    prod_used   INTEGER NOT NULL DEFAULT 0 CHECK (prod_used >= 0),
+    test_used   INTEGER NOT NULL DEFAULT 0 CHECK (test_used >= 0),
+    snap_pinned INTEGER NOT NULL DEFAULT 0 CHECK (snap_pinned >= 0),
+    snap_only   INTEGER NOT NULL DEFAULT 0 CHECK (snap_only >= 0),
+    snap_count  INTEGER NOT NULL DEFAULT 0 CHECK (snap_count >= 0)
+);
 """
 
 
@@ -129,9 +166,33 @@ class Store:
     # -- plumbing ---------------------------------------------------------
 
     def init_db(self) -> None:
+        """Create the schema and upgrade a legacy database once.
+
+        A legacy library has volume data but no ``pool_stats`` row: the
+        counters are rebuilt with one full accounting pass (allowed only for
+        the upgrade) and free slots are backfilled.  Existing rows in every
+        other table are left untouched.
+        """
         conn = _connect(self.db_path)
         try:
             conn.executescript(SCHEMA)
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                configured = conn.execute(
+                    "SELECT COUNT(*) AS n FROM volumes").fetchone()["n"]
+                migrated = conn.execute(
+                    "SELECT COUNT(*) AS n FROM pool_stats").fetchone()["n"]
+                if configured and not migrated:
+                    # Legacy library: one full accounting pass, then register
+                    # every zero-refs block the old schema never indexed.
+                    self._recompute_stats_locked(conn)
+                    conn.execute(
+                        "INSERT OR IGNORE INTO free_slots(phys_id) "
+                        "SELECT id FROM pool WHERE refs = 0")
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
         finally:
             conn.close()
 
@@ -140,7 +201,8 @@ class Store:
 
         One write lock covers the whole read → decide → write sequence, which
         serialises concurrent snapshot creation and test writes.  A
-        StorageError rolls back, so a refused operation leaves no trace.
+        StorageError rolls back, so a refused operation leaves no trace —
+        data, counters and free slots all return to their committed state.
         """
         last_exc = None
         for attempt in range(LOCK_RETRIES):
@@ -183,7 +245,82 @@ class Store:
         return {"capacity": rows["pool"], "prod": rows["prod"], "test": rows["test"]}
 
     @staticmethod
+    def _stats(conn) -> sqlite3.Row:
+        """The one maintained counter row — O(1), no table traversal."""
+        return conn.execute(
+            "SELECT used, prod_used, test_used, snap_pinned, snap_only, snap_count "
+            "FROM pool_stats WHERE id = 1").fetchone()
+
+    @staticmethod
+    def _bump(conn, **deltas: int) -> None:
+        if not deltas:
+            return
+        sets = ", ".join(f"{name} = {name} + ?" for name in deltas)
+        conn.execute(f"UPDATE pool_stats SET {sets} WHERE id = 1",
+                     tuple(deltas.values()))
+
+    @staticmethod
+    def _reserve(geo, st) -> int:
+        """Free blocks the pool must keep available for production."""
+        return (geo["prod"] - st["prod_used"]) + st["snap_pinned"]
+
+    def _guard(self, conn, geo) -> None:
+        """Roll back unless the just-applied change still honours the reserve."""
+        st = self._stats(conn)
+        free = geo["capacity"] - st["used"]
+        if st["used"] > geo["capacity"] or free < self._reserve(geo, st):
+            raise StorageError(
+                "空间不足：该操作会侵占生产卷预留，已拒绝并保持原数据不变。", 409)
+
+    def _summary_locked(self, conn) -> dict:
+        """Build the panel straight from the committed counter row."""
+        geo = self._geometry(conn)
+        c = self._stats(conn)
+        capacity = geo["capacity"]
+        reserve = self._reserve(geo, c)
+        free = capacity - c["used"]
+        allocatable = max(0, free - reserve)
+        snapshots = [
+            {"id": r["id"], "created_at": r["created_at"], "block_count": geo["prod"]}
+            for r in conn.execute("SELECT id, created_at FROM snapshots ORDER BY id")
+        ]
+        return {
+            "block_size": BLOCK_SIZE,
+            "block_bytes": BLOCK_SIZE,
+            "capacity_blocks": capacity,
+            "capacity_bytes": capacity * BLOCK_SIZE,
+            "prod_blocks": geo["prod"],
+            "test_blocks": geo["test"],
+            "used_physical_blocks": c["used"],
+            "prod_used_blocks": c["prod_used"],
+            "snap_only_blocks": c["snap_only"],
+            "snap_shared_blocks": c["snap_pinned"],
+            "test_used_blocks": c["test_used"],
+            "reserved_blocks": reserve,
+            "reserved_unfulfilled_blocks": geo["prod"] - c["prod_used"],
+            "reserved_cow_blocks": c["snap_pinned"],
+            "free_blocks": free,
+            "free_beyond_reserve_blocks": free - reserve,
+            "allocatable_to_test_blocks": allocatable,
+            "unallocated_blocks": max(0, allocatable - c["test_used"]),
+            "snapshot_active": c["snap_count"] > 0,
+            "snapshots": snapshots,
+        }
+
+    def summary(self):
+        """Accounting snapshot, or ``None`` before the pool is configured."""
+        def op(conn):
+            if not conn.execute("SELECT COUNT(*) AS n FROM volumes").fetchone()["n"]:
+                return None
+            return self._summary_locked(conn)
+        return self._read_tx(op)
+
+    # -- full-scan accounting (upgrade + verification only) ---------------
+
+    @staticmethod
     def _counts(conn) -> dict:
+        """Whole-pool recomputation.  Used for the one-off legacy upgrade and
+        by ``verify_accounting``; never on a hot write/read path."""
         used = conn.execute(
             "SELECT COUNT(*) AS n FROM pool WHERE refs > 0").fetchone()["n"]
         prod_written = conn.execute(
@@ -202,81 +339,75 @@ class Store:
         ).fetchone()["n"]
         snap_count = conn.execute(
             "SELECT COUNT(*) AS n FROM snapshots").fetchone()["n"]
-        return {"used": used, "prod_written": prod_written, "test_used": test_used,
-                "pinned": pinned, "snap_only": snap_only, "snap_count": snap_count}
+        return {"used": used, "prod_used": prod_written, "test_used": test_used,
+                "snap_pinned": pinned, "snap_only": snap_only,
+                "snap_count": snap_count}
 
-    @staticmethod
-    def _reserve(geo, counts) -> int:
-        """Free blocks the pool must keep available for production."""
-        return (geo["prod"] - counts["prod_written"]) + counts["pinned"]
-
-    def _guard(self, conn, geo) -> None:
-        """Roll back unless the just-applied change still honours the reserve."""
-        counts = self._counts(conn)
-        free = geo["capacity"] - counts["used"]
-        if counts["used"] > geo["capacity"] or free < self._reserve(geo, counts):
-            raise StorageError(
-                "空间不足：该操作会侵占生产卷预留，已拒绝并保持原数据不变。", 409)
-
-    def _summary_locked(self, conn) -> dict:
-        geo = self._geometry(conn)
+    def _recompute_stats_locked(self, conn) -> None:
+        """Rebuild the counter row and free-slot index from scratch."""
         c = self._counts(conn)
-        capacity = geo["capacity"]
-        reserve = self._reserve(geo, c)
-        free = capacity - c["used"]
-        allocatable = max(0, free - reserve)
-        snapshots = [
-            {"id": r["id"], "created_at": r["created_at"], "block_count": geo["prod"]}
-            for r in conn.execute("SELECT id, created_at FROM snapshots ORDER BY id")
-        ]
-        return {
-            "block_size": BLOCK_SIZE,
-            "block_bytes": BLOCK_SIZE,
-            "capacity_blocks": capacity,
-            "capacity_bytes": capacity * BLOCK_SIZE,
-            "prod_blocks": geo["prod"],
-            "test_blocks": geo["test"],
-            "used_physical_blocks": c["used"],
-            "prod_used_blocks": c["prod_written"],
-            "snap_only_blocks": c["snap_only"],
-            "snap_shared_blocks": c["pinned"],
-            "test_used_blocks": c["test_used"],
-            "reserved_blocks": reserve,
-            "reserved_unfulfilled_blocks": geo["prod"] - c["prod_written"],
-            "reserved_cow_blocks": c["pinned"],
-            "free_blocks": free,
-            "free_beyond_reserve_blocks": free - reserve,
-            "allocatable_to_test_blocks": allocatable,
-            "unallocated_blocks": max(0, allocatable - c["test_used"]),
-            "snapshot_active": c["snap_count"] > 0,
-            "snapshots": snapshots,
-        }
+        conn.execute(
+            "INSERT INTO pool_stats(id, used, prod_used, test_used, snap_pinned, "
+            "snap_only, snap_count) VALUES (1, ?, ?, ?, ?, ?, ?)",
+            (c["used"], c["prod_used"], c["test_used"], c["snap_pinned"],
+             c["snap_only"], c["snap_count"]))
 
-    def summary(self):
-        """Accounting snapshot, or ``None`` before the pool is configured."""
+    def verify_accounting(self) -> dict:
+        """Cross-check the maintained counters against full scans.
+
+        Test/diagnostic helper: returns the recomputed counts and raises
+        ``AssertionError`` if any maintained counter (or the free-slot index)
+        has drifted from the tables it summarises.
+        """
         def op(conn):
-            if not conn.execute("SELECT COUNT(*) AS n FROM volumes").fetchone()["n"]:
-                return None
-            return self._summary_locked(conn)
+            full = self._counts(conn)
+            st = self._stats(conn)
+            for key, value in full.items():
+                assert st[key] == value, (
+                    f"counter {key} drifted: stats={st[key]} full-scan={value}")
+            free_rows = conn.execute(
+                "SELECT COUNT(*) AS n FROM pool WHERE refs = 0").fetchone()["n"]
+            slot_rows = conn.execute(
+                "SELECT COUNT(*) AS n FROM free_slots").fetchone()["n"]
+            assert free_rows == slot_rows, (
+                f"free_slots drifted: slots={slot_rows} refs-zero-rows={free_rows}")
+            orphans = conn.execute(
+                """SELECT COUNT(*) AS n FROM free_slots f
+                   JOIN pool p ON p.id = f.phys_id WHERE p.refs <> 0"""
+            ).fetchone()["n"]
+            assert orphans == 0, f"free_slots lists {orphans} live blocks"
+            return dict(full)
         return self._read_tx(op)
 
     # -- pool helpers (inside a transaction) ------------------------------
 
     @staticmethod
     def _alloc(conn, payload: bytes) -> int:
-        """Take a physical block, reusing a currently free row when possible."""
+        """Take a physical block, reusing a registered free row when possible."""
         slot = conn.execute(
-            "SELECT id FROM pool WHERE refs = 0 ORDER BY id LIMIT 1").fetchone()
+            "SELECT phys_id FROM free_slots LIMIT 1").fetchone()
         if slot is not None:
+            phys_id = slot["phys_id"]
+            conn.execute("DELETE FROM free_slots WHERE phys_id = ?", (phys_id,))
             conn.execute("UPDATE pool SET data = ?, refs = 1 WHERE id = ?",
-                         (payload, slot["id"]))
-            return slot["id"]
-        cur = conn.execute("INSERT INTO pool(data, refs) VALUES (?, 1)", (payload,))
-        return cur.lastrowid
+                         (payload, phys_id))
+        else:
+            cur = conn.execute(
+                "INSERT INTO pool(data, refs) VALUES (?, 1)", (payload,))
+            phys_id = cur.lastrowid
+        Store._bump(conn, used=1)
+        return phys_id
 
     @staticmethod
     def _release(conn, phys_id: int) -> None:
+        """Drop one reference; a block reaching zero returns to the free pool."""
         conn.execute("UPDATE pool SET refs = refs - 1 WHERE id = ?", (phys_id,))
+        refs = conn.execute(
+            "SELECT refs FROM pool WHERE id = ?", (phys_id,)).fetchone()["refs"]
+        if refs == 0:
+            conn.execute(
+                "INSERT OR IGNORE INTO free_slots(phys_id) VALUES (?)", (phys_id,))
+            Store._bump(conn, used=-1)
 
     @staticmethod
     def _refs(conn, phys_id: int) -> int:
@@ -284,13 +415,14 @@ class Store:
             "SELECT refs FROM pool WHERE id = ?", (phys_id,)).fetchone()["refs"]
 
     @staticmethod
-    def _apply(conn, table: str, lba: int, row, payload: bytes):
-        """Write ``payload`` into ``table[lba]``; return whether a block was spent.
+    def _apply(conn, table: str, lba: int, row, payload: bytes,
+               vol_counter: str, is_prod: bool):
+        """Write ``payload`` into ``table[lba]``, adjusting counters inline.
 
         The row's physical block is rewritten in place only when it is that
         block's sole reference.  Shared blocks (a snapshot, or a previous
         copy) are copied out first, so live content is never clobbered.
-        Returns True when a fresh physical block was taken.
+        Counter deltas stay inside the caller's transaction.
         """
         if row is not None and Store._refs(conn, row["phys_id"]) == 1:
             old = conn.execute("SELECT data FROM pool WHERE id = ?",
@@ -298,16 +430,28 @@ class Store:
             if bytes(old["data"]) != payload:
                 conn.execute("UPDATE pool SET data = ? WHERE id = ?",
                              (payload, row["phys_id"]))
-            return False
+            return
+        old_phys = row["phys_id"] if row is not None else None
+        if old_phys is not None and is_prod:
+            # Only the snapshot can hold a second reference to a production
+            # block; point lookup on the snap physical index, no map traversal.
+            was_pinned = conn.execute(
+                "SELECT 1 FROM snap_blocks WHERE phys_id = ? LIMIT 1",
+                (old_phys,)).fetchone() is not None
+        else:
+            was_pinned = False
         phys = Store._alloc(conn, payload)
         if row is None:
             conn.execute(f"INSERT INTO {table}(lba, phys_id) VALUES (?, ?)",
                          (lba, phys))
+            Store._bump(conn, **{vol_counter: 1})
         else:
             conn.execute(f"UPDATE {table} SET phys_id = ? WHERE lba = ?",
                          (phys, lba))
-            Store._release(conn, row["phys_id"])
-        return True
+            Store._release(conn, old_phys)
+            if was_pinned:
+                # The old block survives solely as snapshot content.
+                Store._bump(conn, snap_pinned=-1, snap_only=1)
 
     @staticmethod
     def _validate_lba(lba, block_count: int) -> int:
@@ -351,6 +495,8 @@ class Store:
                 "INSERT INTO volumes(name, block_count) VALUES (?, ?)",
                 [("pool", capacity_blocks), ("prod", prod_blocks), ("test", test_blocks)],
             )
+            conn.execute(
+                "INSERT INTO pool_stats(id) VALUES (1)")
             return self._summary_locked(conn)
         return self._tx(op)
 
@@ -363,11 +509,17 @@ class Store:
             nonlocal lba
             geo = self._geometry(conn)
             lba = self._validate_lba(lba, geo["prod"])
+            st = self._stats(conn)
             row = conn.execute(
                 "SELECT phys_id FROM prod_blocks WHERE lba = ?", (lba,)).fetchone()
-            self._apply(conn, "prod_blocks", lba, row, payload)
-            # Production may always spend its own reserve, so this guard is a
-            # safety net; it can only fire if the invariant was already broken.
+            needs_block = row is None or self._refs(conn, row["phys_id"]) > 1
+            if needs_block and geo["capacity"] - st["used"] < 1:
+                # Safety net: the reserve invariant means this cannot fire
+                # while the counters are consistent.
+                raise StorageError(
+                    "空间不足：池已满，生产卷写入被拒绝，原数据保持不变。", 409)
+            self._apply(conn, "prod_blocks", lba, row, payload,
+                        vol_counter="prod_used", is_prod=True)
             self._guard(conn, geo)
             return self._summary_locked(conn)
         return self._tx(op)
@@ -396,15 +548,18 @@ class Store:
             row = conn.execute(
                 "SELECT phys_id FROM test_blocks WHERE lba = ?", (lba,)).fetchone()
             if row is None:
-                counts = self._counts(conn)
-                headroom = (geo["capacity"] - counts["used"]
-                            - self._reserve(geo, counts))
+                # Decide against the occupancy/reserve committed when this
+                # transaction takes effect.
+                st = self._stats(conn)
+                headroom = (geo["capacity"] - st["used"]
+                            - self._reserve(geo, st))
                 if headroom < 1:
                     raise StorageError(
                         "余量为零：测试卷不能申请新块，只可覆盖自己已有的块。"
                         if headroom <= 0
                         else "空间不足：本次写入会侵占生产卷预留。", 409)
-            self._apply(conn, "test_blocks", lba, row, payload)
+            self._apply(conn, "test_blocks", lba, row, payload,
+                        vol_counter="test_used", is_prod=False)
             self._guard(conn, geo)
             return self._summary_locked(conn)
         return self._tx(op)
@@ -426,30 +581,33 @@ class Store:
     def create_snapshot(self) -> dict:
         def op(conn):
             geo = self._geometry(conn)
-            if conn.execute("SELECT COUNT(*) AS n FROM snapshots").fetchone()["n"]:
+            st = self._stats(conn)
+            if st["snap_count"]:
                 raise StorageError("已存在一份只读快照，删除后才能再创建。", 409)
-            counts = self._counts(conn)
             # After capture every written block is pinned, so the reserve
             # becomes prod_blocks.  Refuse unless free space can carry it;
             # that is what guarantees every production block stays writable
             # while the snapshot is kept.  The snapshot adds no physical
             # block of its own because it shares the production blocks.
-            free = geo["capacity"] - counts["used"]
+            free = geo["capacity"] - st["used"]
             if free < geo["prod"]:
                 raise StorageError(
                     "空间不足：创建快照后无法保证生产卷每块仍可重写；"
                     "快照未创建，原数据保持不变。", 409)
             now = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime())
-            cur = conn.execute(
+            sid = conn.execute(
                 "INSERT INTO snapshots(created_at, prod_blocks) VALUES (?, ?)",
-                (now, geo["prod"]))
-            sid = cur.lastrowid
-            for r in conn.execute("SELECT lba, phys_id FROM prod_blocks").fetchall():
-                conn.execute(
-                    "INSERT INTO snap_blocks(snapshot_id, lba, phys_id) VALUES (?, ?, ?)",
-                    (sid, r["lba"], r["phys_id"]))
-                conn.execute("UPDATE pool SET refs = refs + 1 WHERE id = ?",
-                             (r["phys_id"],))
+                (now, geo["prod"])).lastrowid
+            # Only the production blocks involved in the capture are touched.
+            conn.execute(
+                "INSERT INTO snap_blocks(snapshot_id, lba, phys_id) "
+                "SELECT ?, lba, phys_id FROM prod_blocks", (sid,))
+            conn.execute(
+                "UPDATE pool SET refs = refs + 1 WHERE id IN "
+                "(SELECT phys_id FROM snap_blocks WHERE snapshot_id = ?)", (sid,))
+            # Every written production block is now shared with the snapshot.
+            self._bump(conn, snap_pinned=st["prod_used"], snap_count=1)
+            self._guard(conn, geo)
             return self._summary_locked(conn)
         return self._tx(op)
 
@@ -474,11 +632,23 @@ class Store:
             if conn.execute("SELECT 1 FROM snapshots WHERE id = ?",
                             (sid,)).fetchone() is None:
                 raise StorageError("快照不存在。", 404)
-            for r in conn.execute(
-                "SELECT phys_id FROM snap_blocks WHERE snapshot_id = ?", (sid,)
-            ).fetchall():
-                self._release(conn, r["phys_id"])
+            st = self._stats(conn)
+            # Set-based, limited to the blocks this snapshot actually holds:
+            # drop its references, then re-register only those that reached
+            # zero (the formerly snapshot-only blocks).
+            conn.execute(
+                "UPDATE pool SET refs = refs - 1 WHERE id IN "
+                "(SELECT phys_id FROM snap_blocks WHERE snapshot_id = ?)", (sid,))
+            conn.execute(
+                "INSERT OR IGNORE INTO free_slots(phys_id) "
+                "SELECT phys_id FROM snap_blocks WHERE snapshot_id = ? "
+                "AND phys_id IN (SELECT id FROM pool WHERE refs = 0)", (sid,))
             conn.execute("DELETE FROM snap_blocks WHERE snapshot_id = ?", (sid,))
             conn.execute("DELETE FROM snapshots WHERE id = ?", (sid,))
+            # Pinned blocks go back to sole production ownership (stay used);
+            # snapshot-only blocks were freed and leave the used tally.
+            self._bump(conn, used=-st["snap_only"], snap_pinned=-st["snap_pinned"],
+                       snap_only=-st["snap_only"], snap_count=-1)
+            self._guard(conn, self._geometry(conn))
             return self._summary_locked(conn)
         return self._tx(op)
